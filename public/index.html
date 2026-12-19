@@ -207,6 +207,30 @@
     }
 
     details.help .help-links a:hover { text-decoration: underline; }
+
+    .search-box select {
+      background: #161b22;
+      color: #e1e4e8;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 0 0.75rem;
+      font-size: 0.9rem;
+    }
+
+    .notice {
+      margin: -0.5rem 0 1rem;
+      padding: 0.5rem 0.75rem;
+      border: 1px solid #9e6a03;
+      border-radius: 6px;
+      color: #d29922;
+      font-size: 0.85rem;
+    }
+
+    .result-heading {
+      color: #8b949e;
+      font-size: 0.8rem;
+      margin-bottom: 0.4rem;
+    }
   </style>
 </head>
 <body>
@@ -216,6 +240,7 @@
       <div>Files: <span id="stat-files">-</span></div>
       <div>Chunks: <span id="stat-chunks">-</span></div>
       <div>Avg Density: <span id="stat-density">-</span></div>
+      <div id="stat-status-wrap">Status: <span id="stat-status">-</span></div>
     </div>
   </header>
 
@@ -228,15 +253,21 @@
           <a href="/help" target="_blank">/help (plain text)</a>
           <a href="/openapi.json" target="_blank">/openapi.json</a>
           <a href="/api/stats" target="_blank">/api/stats</a>
-          <a href="/api/documents" target="_blank">/api/documents</a>
+          <a href="/api/files" target="_blank">/api/files</a>
         </div>
       </div>
     </details>
 
     <div class="search-box">
       <input type="text" id="query" placeholder="Search your knowledge base..." autofocus />
+      <select id="mode" title="Ranking method">
+        <option value="hybrid">Hybrid</option>
+        <option value="vector">Meaning</option>
+        <option value="keyword">Keyword</option>
+      </select>
       <button onclick="doSearch()">Search</button>
     </div>
+    <div class="notice" id="notice" hidden></div>
 
     <div class="results" id="results">
       <div class="empty-state">
@@ -247,10 +278,14 @@
 
   <script>
     const queryInput = document.getElementById('query')
+    const modeSelect = document.getElementById('mode')
     const resultsDiv = document.getElementById('results')
 
     queryInput.addEventListener('keydown', e => {
       if (e.key === 'Enter') doSearch()
+    })
+    modeSelect.addEventListener('change', () => {
+      if (queryInput.value.trim()) doSearch()
     })
 
     async function loadStats() {
@@ -260,6 +295,16 @@
         document.getElementById('stat-files').textContent = data.totalFiles
         document.getElementById('stat-chunks').textContent = data.totalChunks
         document.getElementById('stat-density').textContent = data.avgDensity.toFixed(3)
+        const ix = data.indexing
+        let status = 'ready'
+        if (ix && ix.state !== 'idle') status = `${ix.state}${ix.queued ? ` (${ix.queued} queued)` : ''}`
+        if (ix && ix.errors) status += `, ${ix.errors} error${ix.errors === 1 ? '' : 's'}`
+        const statusEl = document.getElementById('stat-status')
+        statusEl.textContent = status
+        statusEl.title = ix && ix.lastError ? `${ix.lastError.filePath || ''}: ${ix.lastError.message}` : (ix && ix.current) || ''
+        const notice = document.getElementById('notice')
+        notice.hidden = data.semantic !== false
+        notice.textContent = 'Running with the hash embedder: "Meaning" results match similar spelling only.'
         if (data.watchName) {
           const h1 = document.getElementById('watch-name')
           h1.textContent = data.watchName
@@ -271,73 +316,63 @@
       } catch {}
     }
 
+    let searchSeq = 0
     async function doSearch() {
       const query = queryInput.value.trim()
       if (!query) return
-
+      const seq = ++searchSeq
       try {
-        const [vectorRes, fuzzyRes] = await Promise.all([
-          fetch('/api/search/vector', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ query, k: 20 }),
-          }).then(r => r.json()),
-          fetch(`/api/search/fuzzy?q=${encodeURIComponent(query)}`).then(r => r.json()),
-        ])
-
-        renderResults(vectorRes.results, fuzzyRes.results)
+        const params = new URLSearchParams({ q: query, k: '20', mode: modeSelect.value })
+        const res = await fetch(`/api/search?${params}`)
+        const data = await res.json()
+        if (seq !== searchSeq) return
+        if (!res.ok) throw new Error(data.error || res.statusText)
+        renderResults(data.results || [], data.mode)
       } catch (err) {
-        resultsDiv.innerHTML = `<div class="empty-state">Error: ${err.message}</div>`
+        resultsDiv.innerHTML = `<div class="empty-state">Error: ${escapeHtml(err.message)}</div>`
       }
     }
 
-    function renderResults(vectorResults, fuzzyResults) {
-      const hasVector = vectorResults && vectorResults.length > 0
-      const hasFuzzy = fuzzyResults && fuzzyResults.length > 0
-
-      if (!hasVector && !hasFuzzy) {
+    function renderResults(results, mode) {
+      if (!results.length) {
         resultsDiv.innerHTML = '<div class="empty-state">No results found.</div>'
         return
       }
-
-      let html = ''
-
-      if (hasVector) {
-        html += '<h3 style="color:#58a6ff;margin-bottom:0.5rem">Vector Results</h3>'
-        html += vectorResults.map(renderCard).join('')
-      }
-
-      if (hasFuzzy) {
-        html += `<h3 style="color:#58a6ff;margin:${hasVector ? '1.5rem' : '0'} 0 0.5rem">Fuzzy Results</h3>`
-        html += fuzzyResults.map(renderCard).join('')
-      }
-
-      resultsDiv.innerHTML = html
+      resultsDiv.innerHTML = results.map(r => renderCard(r, mode)).join('')
     }
 
-    function renderCard(r) {
+    function matchedBy(r, mode) {
+      if (mode !== 'hybrid') return ''
+      const v = r.vectorScore != null, k = r.keywordScore != null
+      return `<span>${v && k ? 'meaning + keyword' : v ? 'meaning' : 'keyword'}</span>`
+    }
+
+    function renderCard(r, mode) {
+      const density = Number(r.density) || 0
       return `
         <div class="result-card">
           <div class="result-header">
-            <span class="result-path">${escapeHtml(r.filePath)}</span>
+            <span class="result-path">${escapeHtml(r.filePath)}${r.startLine > 1 ? ':' + Number(r.startLine) : ''}</span>
             <div class="result-meta">
-              <span>chunk ${r.chunkIndex}</span>
-              <span>score: ${r.score?.toFixed(3) ?? '-'}</span>
+              <span>${escapeHtml(r.kind || '')}</span>
+              ${matchedBy(r, mode)}
+              <span>score: ${Number(r.score).toFixed(3)}</span>
               <span>
-                density: ${r.density?.toFixed(3) ?? '-'}
+                density: ${density.toFixed(3)}
                 <span class="density-bar">
-                  <span class="fill" style="width: ${(r.density ?? 0) * 100}%"></span>
+                  <span class="fill" style="width: ${Math.min(density, 1) * 100}%"></span>
                 </span>
               </span>
             </div>
           </div>
+          ${r.heading ? `<div class="result-heading">${escapeHtml(r.heading)}</div>` : ''}
           <div class="result-text">${escapeHtml(r.text)}</div>
         </div>
       `
     }
 
     function escapeHtml(str) {
-      return str
+      return String(str)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')

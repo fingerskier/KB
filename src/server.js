@@ -1,233 +1,348 @@
 import express from 'express'
-import { resolve, basename } from 'path'
+import { resolve, basename, sep, dirname } from 'path'
 import { fileURLToPath } from 'url'
-import { dirname } from 'path'
+import { readFileSync } from 'fs'
+import { extractFile } from './extract.js'
+import { createMcpHandler } from './mcp.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
+const VERSION = JSON.parse(readFileSync(resolve(__dirname, '..', 'package.json'), 'utf8')).version
 
-export function createServer(store, embedder, options = {}) {
-  const app = express()
-  const watchDir = options.watchDir || process.cwd()
+const MODES = new Set(['hybrid', 'vector', 'keyword'])
 
-  app.use(express.json())
-  // Suppress 404 noise from browser favicon probes (the dashboard
-  // <link rel="icon" href="data:,"> covers loaded pages, but bare hits
-  // to non-dashboard routes still ask for /favicon.ico).
-  app.get('/favicon.ico', (req, res) => res.status(204).end())
-  app.use(express.static(resolve(__dirname, '..', 'public')))
+function intParam(value, fallback, min, max) {
+  const n = parseInt(value, 10)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(Math.max(n, min), max)
+}
 
-  // Help
-  app.get('/help', (req, res) => {
-    res.type('text/plain').send(`Underrow - KnowledgeBase Driver
+const HELP = `Underrow - KnowledgeBase Driver
 
-Underrow watches a directory for file changes, chunks the content,
-computes vector embeddings and information density, and makes
-everything searchable via a web dashboard and REST API.
+Underrow watches a directory, extracts text from the files in it (plain
+text, code, Markdown, PDF, Word, Excel, PowerPoint, OpenDocument, EPUB,
+RTF, HTML, notebooks), embeds it with a local model, and makes it
+searchable by meaning and by keyword.
 
 Routes
 ------
 
-GET  /              Web dashboard with search UI and live stats
+GET  /              Web dashboard
 GET  /help          This help text
-GET  /openapi.json  OpenAPI 3.0 spec for the API
+GET  /openapi.json  OpenAPI 3.0 spec
 
-GET  /api/stats
-  Returns indexing statistics: file count, chunk count, average density.
+GET  /api/search?q=...&k=10&mode=hybrid
+POST /api/search    { "query": "...", "k": 10, "mode": "hybrid" }
+  mode: hybrid (default) | vector | keyword
+  Hybrid merges the semantic and keyword rankings.
 
-GET  /api/documents
-  Returns metadata for every indexed chunk.
+POST /api/search/vector          { "query": "...", "k": 10 }
+GET  /api/search/keyword?q=...&limit=20
+GET  /api/search/fuzzy?q=...     Alias of /api/search/keyword
 
-POST /api/search/vector
-  Body: { "query": "...", "k": 10 }
-  Embeds the query and returns the top-k chunks by cosine similarity.
+GET  /api/stats                  Counts, file kinds, indexing progress
+GET  /api/files?limit=&offset=   Indexed files
+GET  /api/file?path=...          Chunks of one file
+GET  /api/file/text?path=...     Extracted text of one file
+GET  /api/documents?limit=&offset=   Chunk metadata, paged
 
-GET  /api/search/fuzzy?q=...&limit=20&threshold=0.4
-  Fuzzy text search across all indexed chunks.
+POST /mcp           MCP endpoint (Streamable HTTP) for agents.
+                    Tools: search, read_document, list_files, stats
 
-Environment / CLI
------------------
+CLI
+---
   underrow [dir]           Directory to watch (default: cwd)
   --port, -p <number>      Server port (default: 3737, env: KB_PORT)
-  --data, -d <path>        Data storage dir (default: ./data, env: KB_DATA_DIR)
-  --ext <.a,.b>            Opt-in extensions (extends defaults; repeatable)
-  --no-probe               Disable UTF-8 probe for extensionless files
+  --host <addr>            Bind address (default: 127.0.0.1, env: KB_HOST)
+  --data, -d <path>        Index directory (default: ~/.underrow/data/<dir>)
+  --model <id>             Embedding model (default: Xenova/bge-small-en-v1.5)
+  --embedder <local|hash>  "hash" needs no model download but is not semantic
+  --ext <.a,.b>            Extra extensions to read as plain text (repeatable)
+  --no-probe               Do not sniff files with unknown extensions
+  --reindex                Rebuild the index from scratch
 
-  .kbrc.json in watched dir may set: extensions, ignore, probeExtensionless
-`)
-  })
+Files in the watched directory
+------------------------------
+  .kbignore    Paths to leave out, gitignore syntax
+  .kbrc.json   { "extensions": [], "ignore": [], "probe": true,
+                 "model": "...", "maxTextMB": 2, "maxDocMB": 64 }
+`
 
-  // Vector search
-  app.post('/api/search/vector', async (req, res) => {
-    const { query, k = 10 } = req.body
+export function createServer(store, embedder, options = {}) {
+  const app = express()
+  const watchDir = resolve(options.watchDir || process.cwd())
+  const indexer = options.indexer
 
-    if (!query) {
-      return res.status(400).json({ error: 'query is required' })
+  async function search(query, { k = 10, mode = 'hybrid' } = {}) {
+    if (!MODES.has(mode)) mode = 'hybrid'
+    if (mode === 'keyword') return store.keywordSearch(query, k)
+    const vec = await embedder.embedQuery(query)
+    return mode === 'vector' ? store.vectorSearch(vec, k) : store.hybridSearch(query, vec, k)
+  }
+
+  function stats() {
+    const s = store.getStats()
+    return {
+      ...s,
+      semantic: embedder.semantic !== false,
+      watchDir,
+      watchName: basename(watchDir),
+      indexing: indexer ? indexer.status() : null,
+      version: VERSION,
     }
+  }
 
+  /** Re-extracts the text of an indexed file. Path must stay inside watchDir. */
+  async function readDocument(relPath) {
+    if (!relPath || !store.getFile(relPath)) return null
+    const abs = resolve(watchDir, relPath)
+    if (abs !== watchDir && !abs.startsWith(watchDir + sep)) return null
     try {
-      const vec = await embedder.embed(query)
-      const results = store.vectorSearch(vec, k)
-      res.json({ results })
-    } catch (err) {
-      res.status(500).json({ error: err.message })
+      const doc = await extractFile(abs, options.indexerOptions || {})
+      return doc && { filePath: relPath, kind: doc.kind, text: doc.text }
+    } catch {
+      return null
     }
+  }
+
+  app.use(express.json({ limit: '1mb' }))
+  app.get('/favicon.ico', (req, res) => res.status(204).end())
+  app.use(express.static(resolve(__dirname, '..', 'public')))
+
+  app.get('/help', (req, res) => res.type('text/plain').send(HELP))
+
+  const wrap = fn => (req, res) => Promise.resolve(fn(req, res)).catch(err => {
+    res.status(500).json({ error: err.message })
   })
 
-  // Fuzzy text search
-  app.get('/api/search/fuzzy', (req, res) => {
-    const { q, limit = 20, threshold = 0.4 } = req.query
+  // Hybrid / vector / keyword search
+  const searchRoute = wrap(async (req, res) => {
+    const src = req.method === 'POST' ? (req.body || {}) : req.query
+    const query = String(src.query ?? src.q ?? '').trim()
+    if (!query) return res.status(400).json({ error: 'query is required' })
+    const mode = MODES.has(src.mode) ? src.mode : 'hybrid'
+    const k = intParam(src.k ?? src.limit, 10, 1, 200)
+    res.json({ query, mode, results: await search(query, { k, mode }) })
+  })
+  app.get('/api/search', searchRoute)
+  app.post('/api/search', searchRoute)
 
-    if (!q) {
-      return res.status(400).json({ error: 'q query parameter is required' })
-    }
+  app.post('/api/search/vector', wrap(async (req, res) => {
+    const { query, k } = req.body || {}
+    if (!query || typeof query !== 'string') return res.status(400).json({ error: 'query is required' })
+    res.json({ results: await search(query, { k: intParam(k, 10, 1, 200), mode: 'vector' }) })
+  }))
 
-    const results = store.fuzzySearch(q, {
-      limit: parseInt(limit, 10),
-      threshold: parseFloat(threshold),
-    })
-    res.json({ results })
+  const keywordRoute = wrap(async (req, res) => {
+    const q = String(req.query.q ?? '').trim()
+    if (!q) return res.status(400).json({ error: 'q query parameter is required' })
+    res.json({ results: await search(q, { k: intParam(req.query.limit, 20, 1, 200), mode: 'keyword' }) })
+  })
+  app.get('/api/search/keyword', keywordRoute)
+  app.get('/api/search/fuzzy', keywordRoute)
+
+  app.get('/api/stats', (req, res) => res.json(stats()))
+
+  app.get('/api/files', (req, res) => {
+    res.json(store.listFiles({
+      limit: intParam(req.query.limit, 1000, 1, 10000),
+      offset: intParam(req.query.offset, 0, 0, Number.MAX_SAFE_INTEGER),
+    }))
   })
 
-  // Stats
-  app.get('/api/stats', (req, res) => {
-    res.json({ ...store.getStats(), watchDir, watchName: basename(watchDir) })
+  app.get('/api/file', (req, res) => {
+    const chunks = store.getFileChunks(String(req.query.path ?? ''))
+    if (!chunks.length) return res.status(404).json({ error: 'file is not indexed' })
+    res.json({ filePath: chunks[0].filePath, kind: chunks[0].kind, chunks })
   })
 
-  // All metadata
+  app.get('/api/file/text', wrap(async (req, res) => {
+    const doc = await readDocument(String(req.query.path ?? ''))
+    if (!doc) return res.status(404).json({ error: 'file is not indexed' })
+    res.json(doc)
+  }))
+
   app.get('/api/documents', (req, res) => {
-    res.json(store.getAllMetadata())
+    res.json(store.getDocuments({
+      limit: intParam(req.query.limit, 500, 1, 5000),
+      offset: intParam(req.query.offset, 0, 0, Number.MAX_SAFE_INTEGER),
+    }))
   })
 
-  // OpenAPI spec
-  app.get('/openapi.json', (req, res) => {
-    res.json({
-      openapi: '3.0.3',
-      info: {
-        title: 'Underrow',
-        version: '2026.5.2',
-        description: 'KnowledgeBase driver - file watcher with vector and fuzzy search',
-      },
-      paths: {
-        '/api/search/vector': {
-          post: {
-            summary: 'Vector similarity search',
-            requestBody: {
-              required: true,
-              content: {
-                'application/json': {
-                  schema: {
-                    type: 'object',
-                    required: ['query'],
-                    properties: {
-                      query: { type: 'string', description: 'Search text to embed and match against indexed chunks' },
-                      k: { type: 'integer', default: 10, description: 'Number of results to return' },
-                    },
-                  },
-                },
-              },
-            },
-            responses: {
-              200: {
-                description: 'Search results ranked by cosine similarity',
-                content: { 'application/json': { schema: { $ref: '#/components/schemas/SearchResults' } } },
-              },
-              400: { description: 'Missing query' },
-            },
-          },
-        },
-        '/api/search/fuzzy': {
-          get: {
-            summary: 'Fuzzy text search',
-            parameters: [
-              { name: 'q', in: 'query', required: true, schema: { type: 'string' }, description: 'Search query' },
-              { name: 'limit', in: 'query', schema: { type: 'integer', default: 20 }, description: 'Max results' },
-              { name: 'threshold', in: 'query', schema: { type: 'number', default: 0.4 }, description: 'Fuse.js match threshold (0 = exact, 1 = anything)' },
-            ],
-            responses: {
-              200: {
-                description: 'Fuzzy-matched results',
-                content: { 'application/json': { schema: { $ref: '#/components/schemas/SearchResults' } } },
-              },
-              400: { description: 'Missing q parameter' },
-            },
-          },
-        },
-        '/api/stats': {
-          get: {
-            summary: 'Index statistics',
-            responses: {
-              200: {
-                description: 'Current indexing stats',
-                content: {
-                  'application/json': {
-                    schema: {
-                      type: 'object',
-                      properties: {
-                        files: { type: 'integer' },
-                        chunks: { type: 'integer' },
-                        avgDensity: { type: 'number' },
-                      },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-        '/api/documents': {
-          get: {
-            summary: 'All indexed document metadata',
-            responses: {
-              200: {
-                description: 'Array of chunk metadata',
-                content: {
-                  'application/json': {
-                    schema: {
-                      type: 'array',
-                      items: { $ref: '#/components/schemas/ChunkMeta' },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-      components: {
-        schemas: {
-          ChunkMeta: {
-            type: 'object',
-            properties: {
-              id: { type: 'integer' },
-              filePath: { type: 'string' },
-              chunkIndex: { type: 'integer' },
-              text: { type: 'string' },
-              density: { type: 'number' },
-              mtime: { type: 'number' },
-            },
-          },
-          SearchResults: {
-            type: 'object',
-            properties: {
-              results: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    score: { type: 'number' },
-                    filePath: { type: 'string' },
-                    chunkIndex: { type: 'integer' },
-                    text: { type: 'string' },
-                    density: { type: 'number' },
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-    })
-  })
+  app.all('/mcp', createMcpHandler({
+    version: VERSION,
+    watchDir,
+    search,
+    readDocument,
+    stats,
+    listFiles: opts => store.listFiles(opts),
+  }))
+
+  app.get('/openapi.json', (req, res) => res.json(openapi()))
 
   return app
+}
+
+function openapi() {
+  const q = (name, schema, description, required = false) => ({ name, in: 'query', required, schema, description })
+  const json = schema => ({ 'application/json': { schema } })
+  const results = { description: 'Ranked chunks', content: json({ $ref: '#/components/schemas/SearchResults' }) }
+  const mode = { type: 'string', enum: ['hybrid', 'vector', 'keyword'], default: 'hybrid' }
+  return {
+    openapi: '3.0.3',
+    info: {
+      title: 'Underrow',
+      version: VERSION,
+      description: 'Semantic and keyword search over a watched directory',
+    },
+    paths: {
+      '/api/search': {
+        get: {
+          summary: 'Search (hybrid by default)',
+          parameters: [
+            q('q', { type: 'string' }, 'Search text', true),
+            q('k', { type: 'integer', default: 10 }, 'Number of results'),
+            q('mode', mode, 'Ranking method'),
+          ],
+          responses: { 200: results, 400: { description: 'Missing query' } },
+        },
+        post: {
+          summary: 'Search (hybrid by default)',
+          requestBody: {
+            required: true,
+            content: json({
+              type: 'object',
+              required: ['query'],
+              properties: { query: { type: 'string' }, k: { type: 'integer', default: 10 }, mode },
+            }),
+          },
+          responses: { 200: results, 400: { description: 'Missing query' } },
+        },
+      },
+      '/api/search/vector': {
+        post: {
+          summary: 'Semantic search only',
+          requestBody: {
+            required: true,
+            content: json({
+              type: 'object',
+              required: ['query'],
+              properties: { query: { type: 'string' }, k: { type: 'integer', default: 10 } },
+            }),
+          },
+          responses: { 200: results, 400: { description: 'Missing query' } },
+        },
+      },
+      '/api/search/keyword': {
+        get: {
+          summary: 'Keyword (full-text) search only',
+          parameters: [
+            q('q', { type: 'string' }, 'Search text', true),
+            q('limit', { type: 'integer', default: 20 }, 'Max results'),
+          ],
+          responses: { 200: results, 400: { description: 'Missing q' } },
+        },
+      },
+      '/api/stats': {
+        get: {
+          summary: 'Index statistics and indexing progress',
+          responses: { 200: { description: 'Stats', content: json({ $ref: '#/components/schemas/Stats' }) } },
+        },
+      },
+      '/api/files': {
+        get: {
+          summary: 'Indexed files',
+          parameters: [q('limit', { type: 'integer', default: 1000 }), q('offset', { type: 'integer', default: 0 })],
+          responses: { 200: { description: 'Files', content: json({ type: 'array', items: { $ref: '#/components/schemas/File' } }) } },
+        },
+      },
+      '/api/file': {
+        get: {
+          summary: 'Chunks of one file',
+          parameters: [q('path', { type: 'string' }, 'Path relative to the watched directory', true)],
+          responses: { 200: { description: 'Chunks' }, 404: { description: 'Not indexed' } },
+        },
+      },
+      '/api/file/text': {
+        get: {
+          summary: 'Extracted text of one file',
+          parameters: [q('path', { type: 'string' }, 'Path relative to the watched directory', true)],
+          responses: { 200: { description: 'Text' }, 404: { description: 'Not indexed' } },
+        },
+      },
+      '/api/documents': {
+        get: {
+          summary: 'Chunk metadata, paged',
+          parameters: [q('limit', { type: 'integer', default: 500 }), q('offset', { type: 'integer', default: 0 })],
+          responses: { 200: { description: 'Chunks', content: json({ type: 'array', items: { $ref: '#/components/schemas/Chunk' } }) } },
+        },
+      },
+    },
+    components: {
+      schemas: {
+        Chunk: {
+          type: 'object',
+          properties: {
+            id: { type: 'integer' },
+            filePath: { type: 'string', description: 'Relative to the watched directory' },
+            kind: { type: 'string', description: 'text, pdf, docx, xlsx, pptx, ...' },
+            chunkIndex: { type: 'integer' },
+            heading: { type: 'string' },
+            startLine: { type: 'integer' },
+            text: { type: 'string' },
+            density: { type: 'number' },
+            mtime: { type: 'string', format: 'date-time' },
+          },
+        },
+        SearchResults: {
+          type: 'object',
+          properties: {
+            query: { type: 'string' },
+            mode: { type: 'string' },
+            results: {
+              type: 'array',
+              items: {
+                allOf: [
+                  { $ref: '#/components/schemas/Chunk' },
+                  {
+                    type: 'object',
+                    properties: {
+                      score: { type: 'number' },
+                      vectorScore: { type: 'number', nullable: true },
+                      keywordScore: { type: 'number', nullable: true },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+        File: {
+          type: 'object',
+          properties: {
+            filePath: { type: 'string' },
+            kind: { type: 'string' },
+            mtime: { type: 'string', format: 'date-time' },
+            size: { type: 'integer' },
+            chunks: { type: 'integer' },
+            indexedAt: { type: 'string', format: 'date-time' },
+          },
+        },
+        Stats: {
+          type: 'object',
+          properties: {
+            totalFiles: { type: 'integer' },
+            totalChunks: { type: 'integer' },
+            avgDensity: { type: 'number' },
+            kinds: { type: 'object', additionalProperties: { type: 'integer' } },
+            embedder: { type: 'string' },
+            semantic: { type: 'boolean' },
+            watchDir: { type: 'string' },
+            watchName: { type: 'string' },
+            version: { type: 'string' },
+            indexing: { type: 'object', nullable: true },
+          },
+        },
+      },
+    },
+  }
 }

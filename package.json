@@ -1,7 +1,7 @@
 {
   "name": "underrow",
-  "version": "2026.5.12",
-  "description": "KnowledgeBase driver - file watcher with vector and fuzzy search",
+  "version": "2026.12.19",
+  "description": "KnowledgeBase driver - watch a directory, search it by meaning and keyword",
   "type": "module",
   "main": "index.js",
   "bin": {
@@ -10,19 +10,31 @@
   "scripts": {
     "start": "node index.js",
     "dev": "node scripts/dev.js",
-    "test": "node --test"
+    "test": "node --test test/*.test.js"
   },
   "keywords": [
     "knowledgebase",
     "vector-search",
-    "faiss",
-    "fuzzy-search"
+    "semantic-search",
+    "full-text-search",
+    "mcp"
   ],
   "license": "MIT",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "files": [
+    "index.js",
+    "src",
+    "public",
+    "scripts"
+  ],
   "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
     "chokidar": "^3.6.0",
     "express": "^4.21.0",
-    "faiss-node": "^0.5.1",
-    "fuse.js": "^7.0.0"
+    "fflate": "^0.8.4",
+    "ignore": "^7.0.18",
+    "unpdf": "^3.1.0"
   }
 }
