@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 
 import { resolve, join } from 'path'
-import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync } from 'fs'
+import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync, statSync } from 'fs'
 import { homedir } from 'os'
 import { startWatcher } from './src/watcher.js'
 import { createServer } from './src/server.js'
 import { Store } from './src/store.js'
-import { initEmbedder } from './src/embedder.js'
-import { buildIndexerOptions, parseExtList } from './src/config.js'
+import { initEmbedder, DEFAULT_MODEL } from './src/embedder.js'
+import { buildIndexerOptions, parseExtList, defaultDataDir, IGNORE_FILE } from './src/config.js'
 import { createActivityLogger } from './src/activity-log.js'
+import { CHUNKER_VERSION } from './src/chunker.js'
 
 const args = process.argv.slice(2)
 
@@ -137,13 +138,13 @@ function releaseLock(lockPath) {
   try { unlinkSync(lockPath) } catch {}
 }
 
-function listenWithRetry(app, startPort, allowIncrement, maxTries = 20) {
+function listenWithRetry(app, startPort, host, allowIncrement, maxTries = 20) {
   return new Promise((resolveP, rejectP) => {
     let port = startPort
     let tries = 0
     const tryListen = () => {
       tries++
-      const server = app.listen(port)
+      const server = app.listen(port, host)
       const onListening = () => {
         server.removeListener('error', onError)
         resolveP({ server, port })
@@ -166,7 +167,7 @@ function listenWithRetry(app, startPort, allowIncrement, maxTries = 20) {
 }
 
 if (args.includes('--help') || args.includes('-h') || args[0] === 'help') {
-  console.log(`underrow - watch a directory, embed content, search via UI & API
+  console.log(`underrow - watch a directory, index its files, search by meaning and keyword
 
 Usage: underrow [dir] [options]
        underrow list
@@ -181,24 +182,49 @@ Arguments:
 Options:
   --port, -p       Server port (default: 3737, env: KB_PORT). If not explicitly
                    set and the port is busy, underrow auto-increments.
-  --data, -d       Data storage directory (default: ./data, env: KB_DATA_DIR).
-                   Two instances may not share a data directory.
-  --ext <list>     Comma-separated extensions to opt into indexing
-                   (e.g. --ext .pdf,.docx). May be passed multiple times.
-                   Extends the built-in text-extension allowlist.
-  --no-probe       Disable UTF-8 probing of extensionless files. By default
-                   files without an extension are sniffed (8KB) and indexed
-                   only if they look like UTF-8 text.
+  --host           Address to bind (default: 127.0.0.1, env: KB_HOST).
+                   Use 0.0.0.0 to serve the network; there is no auth.
+  --data, -d       Index directory (env: KB_DATA_DIR). Default is a folder
+                   per watched directory under ~/.underrow/data, so the index
+                   stays out of the watched (and possibly synced) tree.
+  --model <id>     Embedding model from the Hugging Face hub in ONNX form
+                   (default: ${DEFAULT_MODEL}, env: KB_MODEL). Downloaded once
+                   to ~/.underrow/models. Changing it rebuilds the index.
+  --embedder <e>   local (default) or hash. "hash" needs no download but only
+                   matches similar spelling, not meaning. env: KB_EMBEDDER
+  --ext <list>     Extra extensions to read as plain text, comma-separated
+                   (e.g. --ext .foo,.bar). May be passed multiple times.
+  --no-probe       Only index known extensions. By default a file with an
+                   unknown or missing extension is indexed if it is text.
+  --reindex        Discard the index and rebuild it (env: KB_REINDEX=1).
   -h, --help       Show this help
+
+Indexed file types:
+  Plain text, Markdown, source code, config and data files; PDF; Word
+  (.docx), Excel (.xlsx), PowerPoint (.pptx); OpenDocument (.odt .ods .odp);
+  EPUB; RTF; HTML; Jupyter notebooks. Images, media, archives and legacy
+  binary Office files (.doc .xls .ppt) are skipped.
+
+Ignore file (optional):
+  Place ${IGNORE_FILE} in the watched directory. gitignore syntax:
+    drafts/
+    *.bak
+    !keep-this.log
+  It adds to the built-in ignores (node_modules, .git, dist, build, *.log,
+  lock files, .env and key files, sync-conflict copies).
 
 Config file (optional):
   Place .kbrc.json in the watched directory:
     {
-      "extensions": [".pdf", ".docx"],
-      "ignore": ["**/tmp/**"],
-      "probeExtensionless": true
+      "extensions": [".foo"],
+      "ignore": ["tmp/"],
+      "probe": true,
+      "model": "${DEFAULT_MODEL}",
+      "maxTextMB": 2,
+      "maxDocMB": 64
     }
   CLI flags override config; config extends defaults.
+  Restart underrow after changing either file.
 `)
   process.exit(0)
 }
@@ -210,23 +236,41 @@ if (args[0] === 'list') {
 
 const portExplicit = !!process.env.KB_PORT || args.includes('--port') || args.includes('-p')
 const PORT = parseInt(flag('--port', flag('-p', process.env.KB_PORT || '3737')), 10)
-const DATA_DIR = resolve(flag('--data', flag('-d', process.env.KB_DATA_DIR || './data')))
+const HOST = flag('--host', process.env.KB_HOST || '127.0.0.1')
+const DATA_FLAG = flag('--data', flag('-d', process.env.KB_DATA_DIR || ''))
+const MODEL_FLAG = flag('--model', process.env.KB_MODEL || '')
+const EMBEDDER_FLAG = flag('--embedder', process.env.KB_EMBEDDER || '')
 const CLI_EXT = flagAll('--ext').flatMap(parseExtList)
 const NO_PROBE = boolFlag('--no-probe')
+const REINDEX = boolFlag('--reindex') || process.env.KB_REINDEX === '1'
+const unknownFlag = args.find(a => a.startsWith('-'))
+if (unknownFlag) {
+  console.error(`unknown option: ${unknownFlag} (see underrow --help)`)
+  process.exit(2)
+}
 const WATCH_DIR = resolve(args[0] || process.env.KB_WATCH_DIR || process.cwd())
+const DATA_DIR = DATA_FLAG ? resolve(DATA_FLAG) : defaultDataDir(WATCH_DIR)
+
+if (!existsSync(WATCH_DIR) || !statSync(WATCH_DIR).isDirectory()) {
+  console.error(`not a directory: ${WATCH_DIR}`)
+  process.exit(2)
+}
 
 const indexerOptions = buildIndexerOptions({
   watchDir: WATCH_DIR,
+  dataDir: DATA_DIR,
   cliExt: CLI_EXT,
   probeOverride: NO_PROBE ? false : undefined,
 })
 
 let lockPath = null
 let activityLog = null
+let store = null
 let cleaned = false
 function cleanup() {
   if (cleaned) return
   cleaned = true
+  store?.close()
   if (lockPath) releaseLock(lockPath)
   deregisterInstance(process.pid)
   activityLog?.lifecycle('process_exit')
@@ -247,41 +291,55 @@ async function main() {
     startedAt: Date.now(),
   })
 
+  const provider = EMBEDDER_FLAG || indexerOptions.embedder || 'local'
+  const model = MODEL_FLAG || indexerOptions.model || DEFAULT_MODEL
+
   console.log(`KB starting...`)
   console.log(`  Watch dir : ${WATCH_DIR}`)
   console.log(`  Data dir  : ${DATA_DIR}`)
-  console.log(`  Port      : ${PORT}${portExplicit ? '' : ' (auto-increment if busy)'}`)
-  console.log(`  Extensions: ${indexerOptions.extensions.size} (probe ext-less: ${indexerOptions.probeExtensionless ? 'on' : 'off'})`)
+  console.log(`  Address   : ${HOST}:${PORT}${portExplicit ? '' : ' (auto-increment if busy)'}`)
+  console.log(`  Embedder  : ${provider === 'local' ? model : provider}`)
+  console.log(`  Ignores   : ${indexerOptions.ignorePatterns.length} patterns (${indexerOptions.userIgnoreCount} yours)`)
+  console.log(`  Probe unknown extensions: ${indexerOptions.probe ? 'on' : 'off'}`)
   console.log(`  Activity log: ${activityLog.filePath}`)
+  if (indexerOptions.configPath) console.log(`  Config    : ${indexerOptions.configPath}`)
+  if (indexerOptions.ignorePath) console.log(`  Ignore file: ${indexerOptions.ignorePath}`)
   activityLog.lifecycle('startup_config', {
     port: PORT,
+    host: HOST,
     portExplicit,
-    extensionCount: indexerOptions.extensions.size,
-    probeExtensionless: indexerOptions.probeExtensionless,
+    embedder: provider,
+    model: provider === 'local' ? model : null,
+    probe: indexerOptions.probe,
     configPath: indexerOptions.configPath || null,
+    ignorePath: indexerOptions.ignorePath || null,
   })
-  if (indexerOptions.configPath) console.log(`  Config    : ${indexerOptions.configPath}`)
 
-  console.log('Loading embedding model...')
-  const embedder = await initEmbedder()
-  console.log('Embedding model ready.')
+  console.log(provider === 'local'
+    ? 'Loading embedding model (first run downloads it)...'
+    : 'Using hash embedder: lexical matching only, not semantic.')
+  const embedder = await initEmbedder({ provider, model })
+  console.log(`Embedder ready: ${embedder.id} (${embedder.dimensions} dimensions)`)
 
-  const store = new Store(DATA_DIR, embedder.dimensions)
-  store._embedder = embedder
-
-  if (process.env.KB_REINDEX === '1') {
-    console.log('KB_REINDEX=1 set — clearing store for full rebuild')
-    store.metadata = []
-    store.vectors = []
-    const faiss = (await import('faiss-node')).default
-    store.index = new faiss.IndexFlatIP(embedder.dimensions)
-    store.save()
+  store = new Store(DATA_DIR, {
+    embedderId: embedder.id,
+    dimensions: embedder.dimensions,
+    identity: { watchDir: WATCH_DIR, chunker: CHUNKER_VERSION },
+  })
+  if (store.rebuilt) console.log('Index was built for a different directory, embedder or version: rebuilding.')
+  if (REINDEX) {
+    console.log('Reindex requested: clearing the index for a full rebuild.')
+    store.clear()
   }
 
-  startWatcher(WATCH_DIR, store, embedder, { ...indexerOptions, activityLog })
+  const indexer = startWatcher(WATCH_DIR, store, embedder, { ...indexerOptions, activityLog })
+  indexer.whenIdle().then(() => {
+    const s = store.getStats()
+    console.log(`Index up to date: ${s.totalFiles} files, ${s.totalChunks} chunks.`)
+  })
 
-  const app = createServer(store, embedder, { watchDir: WATCH_DIR })
-  const { port: actualPort } = await listenWithRetry(app, PORT, !portExplicit)
+  const app = createServer(store, embedder, { watchDir: WATCH_DIR, host: HOST, indexer, indexerOptions })
+  const { port: actualPort } = await listenWithRetry(app, PORT, HOST, !portExplicit)
 
   const startedAt = Date.now()
   writeFileSync(lockPath, JSON.stringify({
@@ -299,8 +357,12 @@ async function main() {
     startedAt,
   })
 
-  console.log(`KB server listening on http://localhost:${actualPort}`)
-  activityLog.lifecycle('server_listening', { port: actualPort, url: `http://localhost:${actualPort}` })
+  const shown = HOST === '0.0.0.0' || HOST === '::' ? 'localhost' : HOST
+  console.log(`KB server listening on http://${shown}:${actualPort}  (MCP: http://${shown}:${actualPort}/mcp)`)
+  if (HOST !== '127.0.0.1' && HOST !== 'localhost' && HOST !== '::1') {
+    console.warn('Warning: serving beyond this machine with no authentication.')
+  }
+  activityLog.lifecycle('server_listening', { port: actualPort, host: HOST, url: `http://${shown}:${actualPort}` })
 }
 
 main().catch(err => {

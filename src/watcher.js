@@ -1,175 +1,254 @@
 import chokidar from 'chokidar'
-import { readFileSync, statSync, openSync, readSync, closeSync } from 'fs'
-import { relative, resolve, basename } from 'path'
-import { chunkText } from './chunker.js'
+import { lstat } from 'fs/promises'
+import { lstatSync } from 'fs'
+import { resolve } from 'path'
+import crypto from 'crypto'
+import { chunkDocument, CHUNKER_VERSION } from './chunker.js'
 import { informationDensity } from './density.js'
-import { DEFAULT_TEXT_EXTENSIONS, DEFAULT_IGNORE } from './config.js'
+import { extractFile, classify, sizeLimit, DEFAULT_LIMITS } from './extract.js'
+import { toRelPath } from './config.js'
 
-const PROBE_BYTES = 8192
-const utf8DecoderFatal = new TextDecoder('utf-8', { fatal: true })
+const CHANGE_DEBOUNCE_MS = 400
 
-function fileExt(filePath) {
-  const name = basename(filePath).toLowerCase()
-  const dot = name.lastIndexOf('.')
-  if (dot <= 0) return ''
-  return name.slice(dot)
+function contentHash(text, kind) {
+  return crypto.createHash('sha1').update(`v${CHUNKER_VERSION}\n${kind}\n`).update(text).digest('hex')
 }
 
-export function probeIsUtf8(filePath) {
-  let fd
-  try {
-    fd = openSync(filePath, 'r')
-    const buf = Buffer.alloc(PROBE_BYTES)
-    const bytes = readSync(fd, buf, 0, PROBE_BYTES, 0)
-    if (bytes === 0) return true
-    const slice = buf.subarray(0, bytes)
-    if (slice.includes(0)) return false
-    try {
-      utf8DecoderFatal.decode(slice)
-      return true
-    } catch {
-      return false
-    }
-  } catch {
-    return false
-  } finally {
-    if (fd !== undefined) {
-      try { closeSync(fd) } catch {}
-    }
-  }
+/** What the model sees for a chunk: where it lives, then what it says. */
+function embedInput(relPath, chunk) {
+  const where = chunk.heading ? `${relPath} > ${chunk.heading}` : relPath
+  return `${where}\n\n${chunk.text}`
 }
 
-export function makeFilter(options = {}) {
-  const extensions = options.extensions instanceof Set
-    ? options.extensions
-    : new Set(options.extensions || DEFAULT_TEXT_EXTENSIONS)
-  const probeExtensionless = options.probeExtensionless !== false
-  return function shouldIndex(filePath) {
-    const ext = fileExt(filePath)
-    if (ext) return extensions.has(ext)
-    return probeExtensionless ? probeIsUtf8(filePath) : false
-  }
-}
-
+/**
+ * Indexes one file. Returns what happened:
+ * 'indexed' | 'unchanged' | 'touched' | 'removed' | 'skipped'
+ */
 export async function processFile(filePath, store, embedder, options = {}) {
-  const filter = options.filter || makeFilter(options)
+  const watchDir = options.watchDir || process.cwd()
+  const abs = resolve(filePath)
+  const relPath = toRelPath(watchDir, abs)
   const activityLog = options.activityLog
-  if (!filter(filePath)) return
+  const drop = () => (store.removeFile(relPath) ? 'removed' : 'skipped')
 
-  let text
+  if (options.isIgnored?.(abs, false)) return drop()
+  const type = classify(abs, options)
+  if (!type) return drop()
+
+  // lstat, not stat: a symlink could point outside the watched directory.
+  let st
   try {
-    text = readFileSync(filePath, 'utf8')
+    st = await lstat(abs)
   } catch {
-    return
+    return drop()
+  }
+  if (!st.isFile()) return drop()
+  if (st.size > sizeLimit(abs, type, { ...DEFAULT_LIMITS, ...options.limits })) return drop()
+
+  const stored = store.getFile(relPath)
+  if (stored && stored.mtime === st.mtimeMs && stored.size === st.size) return 'unchanged'
+
+  let doc
+  try {
+    doc = await extractFile(abs, { ...options, size: st.size })
+  } catch (err) {
+    // Unreadable now (corrupt, encrypted): do not keep serving the old text.
+    store.removeFile(relPath)
+    throw err
+  }
+  if (!doc) return drop()
+
+  const hash = contentHash(doc.text, doc.kind)
+  if (stored && stored.hash === hash) {
+    store.touchFile(relPath, { mtime: st.mtimeMs, size: st.size })
+    return 'touched'
   }
 
-  if (!text.trim()) return
-
-  const stat = statSync(filePath)
-  const relPath = relative(process.cwd(), filePath)
-
-  const storedMtime = store.getFileMtime(relPath)
-  if (storedMtime && storedMtime === stat.mtime.toISOString()) {
-    return
-  }
-
-  console.log(`Processing: ${relPath}`)
   activityLog?.lifecycle('file_processing_started', { filePath: relPath })
+  const chunks = chunkDocument(doc.text, { markdown: doc.markdown })
+  if (!chunks.length) return drop()
+  for (const c of chunks) c.density = informationDensity(c.text)
+  const vectors = await embedder.embedDocs(chunks.map(c => embedInput(relPath, c)))
 
-  store.removeFile(relPath)
-
-  const chunks = chunkText(text)
-  const densities = chunks.map(c => informationDensity(c))
-  const vectors = []
-
-  for (const chunk of chunks) {
-    const vec = await embedder.embed(chunk)
-    vectors.push(vec)
+  // Embedding takes a while: the file may have been deleted meanwhile.
+  try {
+    if (!(await lstat(abs)).isFile()) return drop()
+  } catch {
+    return drop()
   }
 
-  store.addChunks(relPath, chunks, vectors, densities, stat.mtime)
-  const avgDensity = (densities.reduce((a, b) => a + b, 0) / densities.length).toFixed(3)
-  console.log(`  Indexed ${chunks.length} chunks (avg density: ${avgDensity})`)
-  activityLog?.lifecycle('file_indexed', { filePath: relPath, chunks: chunks.length, avgDensity: Number(avgDensity) })
+  store.replaceFile(relPath, { kind: doc.kind, mtime: st.mtimeMs, size: st.size, hash }, chunks, vectors)
+  if (!options.quiet) console.log(`Indexed ${relPath} (${doc.kind}, ${chunks.length} chunks)`)
+  activityLog?.lifecycle('file_indexed', { filePath: relPath, kind: doc.kind, chunks: chunks.length })
+  return 'indexed'
+}
+
+/**
+ * Drops index entries whose file is gone, is no longer a regular file, is
+ * now ignored, or is no longer an indexable type. Fast (one lstat each), so
+ * it runs before the server starts answering. A file that cannot be checked
+ * for another reason (permissions, an unmounted drive) is left alone.
+ */
+export function pruneIndex(store, options = {}) {
+  const watchDir = resolve(options.watchDir || process.cwd())
+  const removed = []
+  for (const relPath of store.listIndexedFiles()) {
+    const abs = resolve(watchDir, relPath)
+    let gone = false
+    if (options.isIgnored?.(abs, false) || !classify(abs, options)) gone = true
+    else {
+      try {
+        gone = !lstatSync(abs).isFile()
+      } catch (err) {
+        gone = err.code === 'ENOENT' || err.code === 'ENOTDIR'
+      }
+    }
+    if (gone && store.removeFile(relPath)) {
+      removed.push(relPath)
+      options.activityLog?.lifecycle('file_removed_stale', { filePath: relPath })
+    }
+  }
+  return removed
 }
 
 export function startWatcher(dir, store, embedder, options = {}) {
-  const filter = makeFilter(options)
-  const procOpts = { ...options, filter }
-  const ignore = options.ignore || DEFAULT_IGNORE
+  const watchDir = resolve(dir)
+  const procOpts = { ...options, watchDir }
+  const activityLog = options.activityLog
+  const isIgnored = options.isIgnored || (() => false)
 
-  const watcher = chokidar.watch(dir, {
-    ignored: ignore,
+  const status = {
+    state: 'scanning',     // scanning | indexing | idle
+    queued: 0,
+    processed: 0,
+    indexed: 0,
+    errors: 0,
+    current: null,
+    lastError: null,
+    lastIndexedAt: null,
+  }
+
+  const watcher = chokidar.watch(watchDir, {
+    // chokidar asks twice: by path alone, then with stats.
+    ignored: (path, stats) => isIgnored(path, stats ? stats.isDirectory() : false),
     persistent: true,
     ignoreInitial: false,
+    followSymlinks: false,
   })
 
-  const queue = []
+  const queue = []            // absolute paths, in order
+  const queued = new Set()
+  const timers = new Map()    // debounce timers for change events
+  let scanning = true
   let processing = false
-  const activityLog = options.activityLog
+  let idleWaiters = []
+
+  function settle() {
+    if (processing || queue.length || timers.size || scanning) return
+    status.state = 'idle'
+    status.current = null
+    for (const fn of idleWaiters) fn()
+    idleWaiters = []
+  }
 
   async function processQueue() {
     if (processing) return
     processing = true
-
     while (queue.length > 0) {
-      const { filePath } = queue.shift()
+      const abs = queue.shift()
+      queued.delete(abs)
+      status.queued = queue.length
+      status.state = 'indexing'
+      status.current = toRelPath(watchDir, abs)
       try {
-        await processFile(filePath, store, embedder, procOpts)
+        const result = await processFile(abs, store, embedder, procOpts)
+        status.processed++
+        if (result === 'indexed') {
+          status.indexed++
+          status.lastIndexedAt = new Date().toISOString()
+        }
       } catch (err) {
-        console.error(`Error processing ${filePath}:`, err.message)
-        activityLog?.errata('file_processing_failed', err, { filePath })
+        status.errors++
+        status.lastError = { filePath: status.current, message: err.message, at: new Date().toISOString() }
+        console.error(`Error processing ${status.current}: ${err.message}`)
+        activityLog?.errata('file_processing_failed', err, { filePath: status.current })
       }
     }
-
     processing = false
+    if (scanning) status.state = 'scanning'
+    settle()
   }
 
-  function enqueue(filePath) {
-    if (!queue.some(q => q.filePath === filePath)) {
-      queue.push({ filePath: resolve(filePath) })
-    }
+  function enqueue(path) {
+    const abs = resolve(path)
+    if (queued.has(abs)) return
+    queued.add(abs)
+    queue.push(abs)
+    status.queued = queue.length
     processQueue()
+  }
+
+  function remove(path) {
+    const relPath = toRelPath(watchDir, resolve(path))
+    try {
+      if (store.removeFile(relPath)) {
+        console.log(`Removed: ${relPath}`)
+        activityLog?.lifecycle('file_removed', { filePath: relPath })
+      }
+    } catch (err) {
+      console.error(`Error removing ${relPath}: ${err.message}`)
+      activityLog?.errata('file_remove_failed', err, { filePath: relPath })
+    }
   }
 
   watcher
     .on('add', enqueue)
-    .on('change', enqueue)
-    .on('unlink', filePath => {
-      const relPath = relative(process.cwd(), resolve(filePath))
-      console.log(`Removed: ${relPath}`)
-      activityLog?.lifecycle('file_removed', { filePath: relPath })
-      try {
-        store.removeFile(relPath)
-      } catch (err) {
-        console.error(`Error removing ${relPath}: ${err.message}`)
-        activityLog?.errata('file_remove_failed', err, { filePath: relPath })
-      }
+    .on('change', path => {
+      // Editors and sync clients write in bursts: wait for the file to settle.
+      const abs = resolve(path)
+      clearTimeout(timers.get(abs))
+      timers.set(abs, setTimeout(() => {
+        timers.delete(abs)
+        enqueue(abs)
+      }, CHANGE_DEBOUNCE_MS))
+    })
+    .on('unlink', remove)
+    .on('error', err => {
+      status.errors++
+      status.lastError = { message: err.message, at: new Date().toISOString() }
+      activityLog?.errata('watcher_error', err)
     })
     .on('ready', () => {
-      const watched = watcher.getWatched()
-      const present = new Set()
-      for (const [d, names] of Object.entries(watched)) {
-        for (const name of names) {
-          const abs = resolve(d, name)
-          present.add(relative(process.cwd(), abs))
-        }
+      // Files deleted while the scan was running.
+      try {
+        for (const gone of pruneIndex(store, procOpts)) console.log(`Removed (stale): ${gone}`)
+      } catch (err) {
+        activityLog?.errata('stale_file_remove_failed', err)
       }
-      for (const indexed of store.listIndexedFiles()) {
-        if (!present.has(indexed)) {
-          console.log(`Removed (stale): ${indexed}`)
-          activityLog?.lifecycle('file_removed_stale', { filePath: indexed })
-          try {
-            store.removeFile(indexed)
-          } catch (err) {
-            console.error(`Error removing ${indexed}: ${err.message}`)
-            activityLog?.errata('stale_file_remove_failed', err, { filePath: indexed })
-          }
-        }
-      }
+      scanning = false
+      if (!processing && !queue.length) settle()
+      else status.state = 'indexing'
+      activityLog?.lifecycle('initial_scan_complete', { queued: queue.length })
     })
 
-  console.log(`Watching ${dir} for changes...`)
-  activityLog?.lifecycle('watcher_started', { watchDir: dir })
-  return watcher
+  // Before anything is served: forget files that are gone or newly ignored.
+  for (const gone of pruneIndex(store, procOpts)) console.log(`Removed (stale): ${gone}`)
+
+  console.log(`Watching ${watchDir} for changes...`)
+  activityLog?.lifecycle('watcher_started', { watchDir })
+
+  return {
+    watcher,
+    status: () => ({ ...status, queued: queue.length }),
+    /** Resolves once the initial scan is done and the queue is empty. */
+    whenIdle: () => new Promise(res => {
+      if (status.state === 'idle') res()
+      else idleWaiters.push(res)
+    }),
+    close: async () => {
+      for (const t of timers.values()) clearTimeout(t)
+      timers.clear()
+      await watcher.close()
+    },
+  }
 }
