@@ -1,7 +1,7 @@
 import express from 'express'
 import { resolve, basename, sep, dirname } from 'path'
 import { fileURLToPath } from 'url'
-import { readFileSync } from 'fs'
+import { readFileSync, lstatSync, realpathSync } from 'fs'
 import { extractFile } from './extract.js'
 import { createMcpHandler } from './mcp.js'
 
@@ -91,18 +91,43 @@ export function createServer(store, embedder, options = {}) {
     }
   }
 
-  /** Re-extracts the text of an indexed file. Path must stay inside watchDir. */
+  const indexerOptions = options.indexerOptions || {}
+
+  /**
+   * Re-extracts the text of an indexed file. The path must be indexed, not
+   * ignored, a regular file, and really inside watchDir (no symlink hops).
+   */
   async function readDocument(relPath) {
     if (!relPath || !store.getFile(relPath)) return null
     const abs = resolve(watchDir, relPath)
-    if (abs !== watchDir && !abs.startsWith(watchDir + sep)) return null
+    if (!abs.startsWith(watchDir + sep)) return null
     try {
-      const doc = await extractFile(abs, options.indexerOptions || {})
+      if (indexerOptions.isIgnored?.(abs, false)) return null
+      if (!lstatSync(abs).isFile()) return null
+      const realRoot = realpathSync(watchDir)
+      if (!realpathSync(abs).startsWith(realRoot + sep)) return null
+      const doc = await extractFile(abs, indexerOptions)
       return doc && { filePath: relPath, kind: doc.kind, text: doc.text }
     } catch {
       return null
     }
   }
+
+  // A loopback server is still reachable from web pages: by DNS rebinding
+  // (a hostile name resolving to 127.0.0.1) or cross-origin requests. Only
+  // answer when the request is addressed to, and comes from, this machine.
+  const LOCAL = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i
+  const loopbackOnly = !options.host || ['127.0.0.1', 'localhost', '::1'].includes(options.host)
+  app.use((req, res, next) => {
+    if (loopbackOnly) {
+      const origin = req.headers.origin
+      const originOk = !origin || LOCAL.test(origin.replace(/^https?:\/\//i, ''))
+      if (!LOCAL.test(req.headers.host || '') || !originOk) {
+        return res.status(403).json({ error: 'this server only answers local requests' })
+      }
+    }
+    next()
+  })
 
   app.use(express.json({ limit: '1mb' }))
   app.get('/favicon.ico', (req, res) => res.status(204).end())

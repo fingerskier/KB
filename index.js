@@ -9,6 +9,7 @@ import { Store } from './src/store.js'
 import { initEmbedder, DEFAULT_MODEL } from './src/embedder.js'
 import { buildIndexerOptions, parseExtList, defaultDataDir, IGNORE_FILE } from './src/config.js'
 import { createActivityLogger } from './src/activity-log.js'
+import { CHUNKER_VERSION } from './src/chunker.js'
 
 const args = process.argv.slice(2)
 
@@ -320,8 +321,12 @@ async function main() {
   const embedder = await initEmbedder({ provider, model })
   console.log(`Embedder ready: ${embedder.id} (${embedder.dimensions} dimensions)`)
 
-  store = new Store(DATA_DIR, { embedderId: embedder.id, dimensions: embedder.dimensions })
-  if (store.rebuilt) console.log('Index was built with a different embedder or layout: rebuilding.')
+  store = new Store(DATA_DIR, {
+    embedderId: embedder.id,
+    dimensions: embedder.dimensions,
+    identity: { watchDir: WATCH_DIR, chunker: CHUNKER_VERSION },
+  })
+  if (store.rebuilt) console.log('Index was built for a different directory, embedder or version: rebuilding.')
   if (REINDEX) {
     console.log('Reindex requested: clearing the index for a full rebuild.')
     store.clear()
@@ -333,7 +338,7 @@ async function main() {
     console.log(`Index up to date: ${s.totalFiles} files, ${s.totalChunks} chunks.`)
   })
 
-  const app = createServer(store, embedder, { watchDir: WATCH_DIR, indexer, indexerOptions })
+  const app = createServer(store, embedder, { watchDir: WATCH_DIR, host: HOST, indexer, indexerOptions })
   const { port: actualPort } = await listenWithRetry(app, PORT, HOST, !portExplicit)
 
   const startedAt = Date.now()

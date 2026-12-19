@@ -66,7 +66,7 @@ Environment: `KB_PORT`, `KB_HOST`, `KB_DATA_DIR`, `KB_MODEL`, `KB_EMBEDDER`, `KB
 
 A file is indexed when it is one of the document formats above, has a known text extension, or has an unknown extension but turns out to be UTF-8 or UTF-16 text. Images, audio, video, archives, executables and legacy binary Office files (`.doc` `.xls` `.ppt`) are skipped. So are text files over 2 MB and documents over 64 MB.
 
-Scanned PDFs have no text layer and yield nothing: there is no OCR.
+Scanned PDFs have no text layer and yield nothing: there is no OCR. Symbolic links are not followed. Spreadsheet dates appear as Excel serial numbers.
 
 ### `.kbignore`
 
@@ -111,7 +111,9 @@ Restart after changing `.kbignore` or `.kbrc.json`. Files that are newly ignored
 4. **Store.** `src/store.js` writes the file's chunks, vectors and full-text rows in one transaction. A file whose content has not changed is not re-embedded.
 5. **Search.** Vectors are compared by brute force in memory, which is exact and takes a few milliseconds for tens of thousands of chunks.
 
-The index records which model produced it. Starting with a different model rebuilds it.
+The index records which model and which directory produced it. Starting with a different one rebuilds it.
+
+The server only answers requests addressed to `localhost` / `127.0.0.1` unless you pass `--host`.
 
 Each chunk also gets an *information density*: its gzip size divided by its original size.
 

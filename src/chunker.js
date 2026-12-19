@@ -8,11 +8,12 @@
  */
 
 // Bump when chunking changes in a way that should force a re-index.
-export const CHUNKER_VERSION = 2
+export const CHUNKER_VERSION = 3
 
 const DEFAULTS = { targetSize: 1200, maxSize: 1800, overlap: 150 }
 
-const HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*\s*$/
+const HEADING_RE = /^(#{1,6})[ \t]+(\S.*)$/
+const MAX_HEADING_CHARS = 160
 const FENCE_RE = /^\s*(```|~~~)/
 
 function splitLong(text, maxSize) {
@@ -49,19 +50,20 @@ function splitLong(text, maxSize) {
 
 // An oversized block (a long code listing, a table): regroup its lines into
 // pieces of about targetSize, keeping single newlines between lines.
-function splitBlock(lines, targetSize, maxSize) {
+function splitBlock(lines, firstLine, targetSize, maxSize) {
   const out = []
-  let current = ''
-  for (const line of lines) {
+  let current = null
+  lines.forEach((line, i) => {
     for (const part of splitLong(line, maxSize)) {
-      if (current && current.length + part.length + 1 > targetSize) {
+      if (current && current.text.length + part.length + 1 > targetSize) {
         out.push(current)
-        current = ''
+        current = null
       }
-      current += (current ? '\n' : '') + part
+      if (!current) current = { text: part, startLine: firstLine + i }
+      else current.text += '\n' + part
     }
-  }
-  if (current.trim()) out.push(current)
+  })
+  if (current && current.text.trim()) out.push(current)
   return out
 }
 
@@ -101,7 +103,10 @@ export function chunkDocument(text, options = {}) {
       endSection()
       const level = h[1].length
       trail.length = level - 1
-      trail[level - 1] = h[2]
+      // Drop a closing "###" and keep the trail short: it rides on every chunk.
+      let title = h[2].trimEnd()
+      while (title.endsWith('#')) title = title.slice(0, -1)
+      trail[level - 1] = title.trimEnd().slice(0, MAX_HEADING_CHARS)
       section = { heading: trail.filter(Boolean).join(' > '), blocks: [] }
       block = { startLine: i + 1, lines: [line] }
       continue
@@ -126,17 +131,17 @@ export function chunkDocument(text, options = {}) {
     for (const b of sec.blocks) {
       const blockText = b.lines.join('\n').trimEnd()
       const pieces = blockText.length > maxSize
-        ? splitBlock(b.lines, targetSize, maxSize)
-        : [blockText]
+        ? splitBlock(b.lines, b.startLine, targetSize, maxSize)
+        : [{ text: blockText, startLine: b.startLine }]
       for (const piece of pieces) {
-        if (current && current.text.length + piece.length + 2 > targetSize) {
+        if (current && current.text.length + piece.text.length + 2 > targetSize) {
           const carry = tail(current.text, overlap)
           flush()
-          current = { heading: sec.heading, startLine: b.startLine, text: carry ? carry + '\n\n' + piece : piece }
+          current = { heading: sec.heading, startLine: piece.startLine, text: carry ? carry + '\n\n' + piece.text : piece.text }
           continue
         }
-        if (!current) current = { heading: sec.heading, startLine: b.startLine, text: piece }
-        else current.text += '\n\n' + piece
+        if (!current) current = { heading: sec.heading, startLine: piece.startLine, text: piece.text }
+        else current.text += '\n\n' + piece.text
       }
     }
     flush()

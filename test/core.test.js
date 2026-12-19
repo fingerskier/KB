@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync, symlinkSync } from 'node:fs'
+import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -9,7 +10,7 @@ import { extractFile, classify, decodeText, htmlToText, rtfToText } from '../src
 import { Store, ftsQuery } from '../src/store.js'
 import { initEmbedder } from '../src/embedder.js'
 import { buildIndexerOptions, makeIgnoreMatcher, defaultDataDir, DEFAULT_IGNORE } from '../src/config.js'
-import { processFile, startWatcher } from '../src/watcher.js'
+import { processFile, startWatcher, pruneIndex } from '../src/watcher.js'
 import { createServer } from '../src/server.js'
 import { makeDocx, makeXlsx, makePptx, makeOdt, makeEpub, makePdf } from './fixtures.js'
 
@@ -378,4 +379,110 @@ test('watcher + server: end to end over a mixed directory', async t => {
   rmSync(added)
   for (let i = 0; i < 50 && store.getFile('late.txt'); i++) await new Promise(r => setTimeout(r, 100))
   assert.equal(store.getFile('late.txt'), null)
+})
+
+// ------------------------------------------------------------ review regressions
+
+test('chunker: split blocks report real line numbers, headings are capped', () => {
+  const text = Array.from({ length: 600 }, (_, i) => `line ${i}`).join('\n')
+  const lines = chunkDocument(text).map(c => c.startLine)
+  assert.ok(lines.length >= 3)
+  assert.deepEqual(lines, [...new Set(lines)].sort((a, b) => a - b), 'strictly increasing')
+  const long = chunkDocument(`# ${'h'.repeat(5000)}\n\nbody`, { markdown: true })
+  assert.ok(long.every(c => c.heading.length <= 160))
+  assert.equal(chunkDocument('## Title ##\n\nbody', { markdown: true })[0].heading, 'Title')
+})
+
+test('extract: hostile input stays fast and bounded', async t => {
+  const started = Date.now()
+  htmlToText('<script '.repeat(100000) + '<h1>'.repeat(100000) + '<title>'.repeat(100000))
+  chunkDocument('# x' + ' '.repeat(1000000) + 'y\n\n' + ' '.repeat(1000000), { markdown: true })
+  const dir = tmp(t)
+  await extractFile(write(dir, 'spaces.txt', 'a' + ' '.repeat(1500000) + 'b'))
+  assert.ok(Date.now() - started < 3000, `took ${Date.now() - started}ms`)
+  // Line numbers of plain text survive extraction.
+  const doc = await extractFile(write(dir, 'gaps.txt', '\n\n\nfourth line\n\n\n\neighth line\n'))
+  assert.deepEqual(chunkDocument(doc.text, { targetSize: 5, maxSize: 50, overlap: 0 }).map(c => c.startLine), [4, 8])
+})
+
+test('indexer: symlinks, failed extraction, vanished and re-rooted files', async t => {
+  const dir = tmp(t)
+  const outside = tmp(t)
+  const embedder = await initEmbedder({ provider: 'hash' })
+  const store = new Store(':memory:', { embedderId: embedder.id, dimensions: embedder.dimensions })
+  t.after(() => store.close())
+  const opts = { ...buildIndexerOptions({ watchDir: dir }), quiet: true }
+
+  // A symlink to a file outside the tree is never read.
+  write(outside, 'private.txt', 'outside secret')
+  symlinkSync(join(outside, 'private.txt'), join(dir, 'link.txt'))
+  assert.equal(await processFile(join(dir, 'link.txt'), store, embedder, opts), 'skipped')
+  assert.equal(store.getStats().totalFiles, 0)
+
+  // A document that stops being readable drops out instead of going stale.
+  const docx = write(dir, 'report.docx', makeDocx())
+  assert.equal(await processFile(docx, store, embedder, opts), 'indexed')
+  writeFileSync(docx, 'this is not a zip archive at all')
+  utimesSync(docx, new Date(), new Date(Date.now() + 5000))
+  await assert.rejects(processFile(docx, store, embedder, opts))
+  assert.equal(store.getFile('report.docx'), null)
+
+  // Lowering a size limit applies to files already indexed.
+  const big = write(dir, 'big.txt', 'word '.repeat(400))
+  assert.equal(await processFile(big, store, embedder, opts), 'indexed')
+  assert.equal(await processFile(big, store, embedder, { ...opts, limits: { maxTextBytes: 100 } }), 'removed')
+
+  // A file deleted while it is being embedded is not written back.
+  const slow = write(dir, 'slow.md', 'soon to vanish')
+  const slowEmbedder = { ...embedder, embedDocs: async texts => { rmSync(slow); return embedder.embedDocs(texts) } }
+  assert.equal(await processFile(slow, store, slowEmbedder, opts), 'skipped')
+  assert.equal(store.getFile('slow.md'), null)
+
+  // pruneIndex: gone and newly ignored entries leave, the rest stay.
+  const v = await embedder.embedQuery('x')
+  write(dir, 'kept.md', 'kept')
+  write(dir, 'secret/plan.md', 'plan')
+  for (const p of ['kept.md', 'secret/plan.md', 'deleted.md']) {
+    store.replaceFile(p, { mtime: 1, size: 1, hash: p }, [{ text: p }], [v])
+  }
+  write(dir, '.kbignore', 'secret/\n')
+  const reloaded = buildIndexerOptions({ watchDir: dir })
+  assert.deepEqual(pruneIndex(store, reloaded).sort(), ['deleted.md', 'secret/plan.md'])
+  assert.deepEqual([...store.listIndexedFiles()], ['kept.md'])
+})
+
+test('store: a different watched directory or chunker rebuilds the index', t => {
+  const dir = tmp(t)
+  let store = new Store(dir, { embedderId: 'e', dimensions: 4, identity: { watchDir: '/a', chunker: 1 } })
+  store.replaceFile('a.md', { mtime: 1, size: 1, hash: 'h' }, [{ text: 'x' }], [vec(1, 0, 0, 0)])
+  store.close()
+  store = new Store(dir, { embedderId: 'e', dimensions: 4, identity: { watchDir: '/a', chunker: 1 } })
+  assert.equal(store.rebuilt, false)
+  assert.equal(store.getStats().totalFiles, 1)
+  store.close()
+  store = new Store(dir, { embedderId: 'e', dimensions: 4, identity: { watchDir: '/b', chunker: 1 } })
+  assert.equal(store.rebuilt, true)
+  assert.equal(store.getStats().totalFiles, 0)
+  store.close()
+})
+
+test('server: refuses requests not addressed to this machine', async t => {
+  const embedder = await initEmbedder({ provider: 'hash' })
+  const store = new Store(':memory:', { embedderId: embedder.id, dimensions: embedder.dimensions })
+  const app = createServer(store, embedder, { watchDir: tmp(t), host: '127.0.0.1' })
+  const server = await new Promise(res => { const s = app.listen(0, '127.0.0.1', () => res(s)) })
+  t.after(async () => { await new Promise(res => server.close(res)); store.close() })
+  const port = server.address().port
+  const status = headers => new Promise((res, rej) => {
+    http.get({ host: '127.0.0.1', port, path: '/api/stats', headers }, r => { r.resume(); res(r.statusCode) }).on('error', rej)
+  })
+  assert.equal(await status({ host: `127.0.0.1:${port}` }), 200)
+  assert.equal(await status({ host: `localhost:${port}` }), 200)
+  assert.equal(await status({ host: `rebind.attacker.example:${port}` }), 403)
+  assert.equal(await status({ host: `localhost:${port}`, origin: 'https://attacker.example' }), 403)
+  assert.equal(await status({ host: `localhost:${port}`, origin: `http://localhost:${port}` }), 200)
+
+  const batch = Array.from({ length: 21 }, (_, i) => ({ jsonrpc: '2.0', id: i, method: 'ping' }))
+  const res = await fetch(`http://127.0.0.1:${port}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(batch) })
+  assert.equal(res.status, 400)
 })

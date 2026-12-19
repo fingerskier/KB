@@ -125,12 +125,40 @@ export function decodeEntities(s) {
   })
 }
 
-function tidy(text) {
-  return text
-    .replace(/\r\n?/g, '\n')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
+// Line-by-line so a long run of spaces cannot cause regex backtracking.
+// keepLines leaves blank lines alone so line numbers still match the file.
+function tidy(text, { keepLines = false } = {}) {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n').map(l => l.trimEnd())
+  if (keepLines) return lines.join('\n').trimEnd()
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim()
+}
+
+/**
+ * Removes every <tag ...>...</tag> block (and <!-- --> when tag is '!--')
+ * in one pass. An unclosed block swallows the rest of the input.
+ */
+function removeBlocks(html, tag) {
+  const open = tag === '!--' ? '<!--' : '<' + tag
+  const close = tag === '!--' ? '-->' : '</' + tag
+  const lower = html.toLowerCase()
+  let out = ''
+  let pos = 0
+  while (true) {
+    const start = lower.indexOf(open, pos)
+    if (start === -1) return out + html.slice(pos)
+    // "<script" must be the whole tag name, not a prefix of another.
+    if (tag !== '!--' && /[a-z0-9-]/.test(lower[start + open.length] || '')) {
+      out += html.slice(pos, start + open.length)
+      pos = start + open.length
+      continue
+    }
+    out += html.slice(pos, start)
+    const end = lower.indexOf(close, start + open.length)
+    if (end === -1) return out
+    const gt = tag === '!--' ? end + 2 : lower.indexOf('>', end)
+    if (gt === -1) return out
+    pos = gt + 1
+  }
 }
 
 function stripTags(xml) {
@@ -139,11 +167,12 @@ function stripTags(xml) {
 
 export function htmlToText(html) {
   let s = html
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<(script|style|noscript|template|svg)\b[\s\S]*?<\/\1\s*>/gi, '')
-  s = s.replace(/<title[^>]*>([\s\S]*?)<\/title\s*>/i, (m, t) => `\n# ${t.trim()}\n`)
-  s = s.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1\s*>/gi, (m, n, t) =>
-    `\n\n${'#'.repeat(Number(n))} ${t.replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim()}\n\n`)
+  for (const tag of ['!--', 'script', 'style', 'noscript', 'template', 'svg']) s = removeBlocks(s, tag)
+  // Open and close tags are replaced separately: no pairing, no backtracking.
+  s = s
+    .replace(/<title\b[^>]*>/gi, '\n\n# ')
+    .replace(/<h([1-6])\b[^>]*>/gi, (m, n) => `\n\n${'#'.repeat(Number(n))} `)
+    .replace(/<\/(title|h[1-6])\s*>/gi, '\n\n')
   s = s
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(td|th)\s*>/gi, '\t')
@@ -155,11 +184,24 @@ export function htmlToText(html) {
 
 // ------------------------------------------------------------ zip containers
 
-const MAX_ENTRY_BYTES = 256 * 1024 * 1024
+// Decompression budget for one container, against zip bombs.
+const MAX_ENTRY_BYTES = 128 * 1024 * 1024
+const MAX_TOTAL_BYTES = 256 * 1024 * 1024
+const MAX_ENTRIES = 5000
+// One XML fragment (a row, a paragraph) larger than this is not parsed.
+const MAX_FRAGMENT_CHARS = 2_000_000
 
 function unzip(buf, wanted) {
+  let total = 0
+  let count = 0
   return unzipSync(buf, {
-    filter: f => wanted(f.name) && f.originalSize <= MAX_ENTRY_BYTES,
+    filter: f => {
+      if (!wanted(f.name) || f.originalSize > MAX_ENTRY_BYTES) return false
+      if (count >= MAX_ENTRIES || total + f.originalSize > MAX_TOTAL_BYTES) return false
+      count++
+      total += f.originalSize
+      return true
+    },
   })
 }
 
@@ -234,7 +276,7 @@ function extractPptx(buf) {
   return parts.join('\n\n')
 }
 
-function extractXlsx(buf) {
+function extractXlsx(buf, maxChars = DEFAULT_LIMITS.maxExtractedChars) {
   const files = unzip(buf, n => /^xl\/(workbook\.xml|_rels\/workbook\.xml\.rels|sharedStrings\.xml|worksheets\/[^/]+\.xml)$/.test(n))
   const shared = []
   if (files['xl/sharedStrings.xml']) {
@@ -271,11 +313,14 @@ function extractXlsx(buf) {
   }
 
   const parts = []
+  let budget = maxChars // shared strings can repeat: stop once enough is kept
   for (const sheet of sheets) {
     const data = files[sheet.file]
-    if (!data) continue
+    if (!data || budget <= 0) continue
     const rows = []
     for (const row of strFromU8(data).split(/<\/row>/)) {
+      if (budget <= 0) break
+      if (row.length > MAX_FRAGMENT_CHARS) continue
       const cells = []
       for (const m of row.matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
         const body = m[2]
@@ -293,7 +338,11 @@ function extractXlsx(buf) {
         value = decodeEntities(String(value)).replace(/\s+/g, ' ').trim()
         if (value) cells.push(value)
       }
-      if (cells.length) rows.push(cells.join('\t'))
+      if (cells.length) {
+        const line = cells.join('\t')
+        budget -= line.length + 1
+        rows.push(line)
+      }
     }
     if (rows.length) parts.push(`## Sheet: ${sheet.name}\n\n${rows.join('\n')}`)
   }
@@ -304,7 +353,8 @@ function extractOdf(buf) {
   const files = unzip(buf, n => n === 'content.xml')
   if (!files['content.xml']) return ''
   let xml = strFromU8(files['content.xml'])
-  xml = xml.replace(/^[\s\S]*?<office:body>/, '')
+  const bodyAt = xml.indexOf('<office:body>')
+  if (bodyAt !== -1) xml = xml.slice(bodyAt)
   xml = xml
     .replace(/<text:h\b[^>]*text:outline-level="(\d)"[^>]*>/g, (m, n) => `\n\n${'#'.repeat(Math.min(6, Number(n)))} `)
     .replace(/<table:table\b[^>]*table:name="([^"]*)"[^>]*>/g, (m, n) => `\n\n## Sheet: ${n}\n\n`)
@@ -315,7 +365,7 @@ function extractOdf(buf) {
     .replace(/<\/table:table-cell>/g, '\t')
     .replace(/<\/table:table-row>/g, '\n')
     .replace(/<\/text:(p|h)>/g, m => (m.endsWith('h>') ? '\n\n' : '\n'))
-  return stripTags(xml).replace(/\t{2,}/g, '\t').replace(/[\t ]+\n/g, '\n')
+  return stripTags(xml).replace(/\t{2,}/g, '\t')
 }
 
 function extractEpub(buf) {
@@ -413,6 +463,13 @@ function extractNotebook(text) {
 
 // ------------------------------------------------------------ entry point
 
+/** Largest file of this kind we will read. Only containers get the big limit. */
+export function sizeLimit(filePath, type, limits = DEFAULT_LIMITS) {
+  const ext = fileExt(filePath)
+  const container = type === 'document' && (ext === '.pdf' || !!ZIP_KINDS[ext])
+  return container ? limits.maxDocBytes : limits.maxTextBytes
+}
+
 export async function extractFile(filePath, options = {}) {
   const limits = { ...DEFAULT_LIMITS, ...options.limits }
   const type = classify(filePath, options)
@@ -420,7 +477,7 @@ export async function extractFile(filePath, options = {}) {
 
   const size = options.size ?? (await stat(filePath)).size
   if (size === 0) return null
-  if (size > (type === 'document' ? limits.maxDocBytes : limits.maxTextBytes)) return null
+  if (size > sizeLimit(filePath, type, limits)) return null
 
   const ext = fileExt(filePath)
   const buf = await readFile(filePath)
@@ -434,7 +491,7 @@ export async function extractFile(filePath, options = {}) {
     else if (ZIP_KINDS[ext]) {
       kind = ZIP_KINDS[ext]
       const fn = { docx: extractDocx, pptx: extractPptx, xlsx: extractXlsx, odf: extractOdf, epub: extractEpub }[kind]
-      text = fn(buf)
+      text = fn(buf, limits.maxExtractedChars)
       if (kind === 'odf') kind = ext.slice(1)
     } else {
       const decoded = decodeText(buf)
@@ -448,8 +505,9 @@ export async function extractFile(filePath, options = {}) {
     if (text === null) return null
   }
 
-  text = tidy(text)
-  if (!text) return null
+  // Plain text keeps its line structure so reported line numbers are real.
+  text = tidy(text, { keepLines: kind === 'text' })
+  if (!text.trim()) return null
   if (text.length > limits.maxExtractedChars) text = text.slice(0, limits.maxExtractedChars)
   return { kind, text, markdown }
 }

@@ -44,10 +44,15 @@ then there these they this those through to too under until up very was we were 
 whom why will with would you your`.split(/\s+/))
 
 export class Store {
-  constructor(dataDir, { embedderId = 'unknown', dimensions } = {}) {
+  /**
+   * identity: anything else the index depends on (watched directory,
+   * chunker version). Like the embedder, a change rebuilds the index.
+   */
+  constructor(dataDir, { embedderId = 'unknown', dimensions, identity = '' } = {}) {
     this.dataDir = dataDir
     this.dimensions = dimensions
     this.embedderId = embedderId
+    this.identity = typeof identity === 'string' ? identity : JSON.stringify(identity)
     this.rebuilt = false
 
     if (dataDir === ':memory:') {
@@ -97,7 +102,10 @@ export class Store {
     const get = this.db.prepare('SELECT value FROM meta WHERE key = ?')
     const schema = get.get('schema')?.value
     const embedder = get.get('embedder')?.value
-    const stale = (schema && Number(schema) !== SCHEMA_VERSION) || (embedder && embedder !== this.embedderId)
+    const identity = get.get('identity')?.value
+    const stale = (schema && Number(schema) !== SCHEMA_VERSION)
+      || (embedder && embedder !== this.embedderId)
+      || (schema && identity !== this.identity)
     if (stale) {
       // Vectors from another model (or layout) are useless: start over.
       this.db.exec('DROP TABLE chunks_fts; DROP TABLE chunks; DROP TABLE files; DELETE FROM meta;')
@@ -107,6 +115,7 @@ export class Store {
     const set = this.db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
     set.run('schema', String(SCHEMA_VERSION))
     set.run('embedder', this.embedderId)
+    set.run('identity', this.identity)
     if (this.dimensions) set.run('dimensions', String(this.dimensions))
   }
 

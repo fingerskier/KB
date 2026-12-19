@@ -3,6 +3,7 @@
  * Mounted at POST /mcp. Tools: search, read_document, list_files, stats.
  */
 
+const MAX_BATCH = 20
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05']
 
 const TOOLS = [
@@ -121,11 +122,6 @@ export function createMcpHandler(api) {
   }
 
   return async function mcpHandler(req, res) {
-    // Browsers send Origin; only local pages may talk to a local server.
-    const origin = req.headers.origin
-    if (origin && !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(origin)) {
-      return res.status(403).json({ jsonrpc: '2.0', id: null, error: { code: -32000, message: 'origin not allowed' } })
-    }
     if (req.method !== 'POST') {
       res.set('Allow', 'POST')
       return res.status(405).json({ jsonrpc: '2.0', id: null, error: { code: -32000, message: 'use POST' } })
@@ -135,7 +131,15 @@ export function createMcpHandler(api) {
       return res.status(400).json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } })
     }
     if (Array.isArray(body)) {
-      const replies = (await Promise.all(body.map(handleOne))).filter(Boolean)
+      if (body.length > MAX_BATCH) {
+        return res.status(400).json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: `batch larger than ${MAX_BATCH}` } })
+      }
+      // One at a time: a batch must not fan out into parallel extractions.
+      const replies = []
+      for (const msg of body) {
+        const reply = await handleOne(msg)
+        if (reply) replies.push(reply)
+      }
       return replies.length ? res.json(replies) : res.status(202).end()
     }
     const reply = await handleOne(body)
